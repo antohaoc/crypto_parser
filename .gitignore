@@ -1,0 +1,22 @@
+# Секреты и личные сессии (НИКОГДА не коммитить!)
+.env
+*.session
+*.session-journal
+*.session*
+
+# Локальные данные, база сделок и логи
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Python и IDE
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
