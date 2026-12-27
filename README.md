@@ -1,4 +1,4 @@
-# CryptoAttack USDT.P 2026 — Stage 1 Bot (Signal Filter + Paper Trader)
+# Crypto Perpetuals Signal Parser & Strategy Validator (Binance USDⓈ-M)
 
 > **Status:** Early v1 release — currently in testing (paper-trading mode only). Not financial advice.
 
