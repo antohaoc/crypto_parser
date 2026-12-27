@@ -8,7 +8,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from parser import CexTrackSignal
 
@@ -413,8 +413,16 @@ class Storage:
         return self.csv_path
 
     def get_stats(self) -> Dict[str, Any]:
-        rows = self._conn.execute("SELECT * FROM paper_trades ORDER BY id ASC").fetchall()
-        trades = [PaperTrade.from_row(r) for r in rows]
+        rows = self._conn.execute(
+            """
+            SELECT t.*, s.message_id AS _msg_id
+            FROM paper_trades t
+            LEFT JOIN signals s ON s.id = t.signal_id
+            ORDER BY t.id ASC
+            """
+        ).fetchall()
+        trades = [PaperTrade.from_row({col: r[col] for col in TRADE_COLUMNS}) for r in rows]
+        msg_ids: Dict[int, Optional[int]] = {int(r["id"]): r["_msg_id"] for r in rows}
 
         def _summarize(subset: List[PaperTrade]) -> Dict[str, Any]:
             closed = [t for t in subset if t.status in ("TP", "SL", "TIMEOUT")]
@@ -449,6 +457,77 @@ class Storage:
                 "total_pnl_usd": round(total_pnl_usd, 2),
             }
 
+        def _summarize_headline(subset: List[PaperTrade]) -> Dict[str, Any]:
+            """Headline totals: at most one result per alert (msg_id) and coin.
+
+            1A and 1B opened on the same alert are merged into one virtual trade whose
+            PnL fields are the equal-weight average of its filled, closed legs.
+            Trades without a message_id fall back to their own trade id (never merged).
+            """
+            groups: Dict[Tuple[Any, ...], List[PaperTrade]] = {}
+            for t in subset:
+                mid = msg_ids.get(t.id)
+                if mid is None or int(mid) == 0:
+                    key: Tuple[Any, ...] = ("trade", t.id, t.symbol)
+                else:
+                    key = ("msg", int(mid), t.symbol)
+                groups.setdefault(key, []).append(t)
+
+            closed_status: List[str] = []
+            nets: List[float] = []
+            roes: List[float] = []
+            pnls: List[float] = []
+            expired = open_cnt = pending = 0
+            for legs in groups.values():
+                filled = [t for t in legs if t.status in ("TP", "SL", "TIMEOUT")]
+                if filled:
+                    n = len(filled)
+                    net = sum((t.net_pnl_pct or 0.0) for t in filled) / n
+                    statuses = {t.status for t in filled}
+                    if len(statuses) == 1:
+                        outcome = next(iter(statuses))
+                    elif net > 0:
+                        outcome = "TP"
+                    elif net < 0:
+                        outcome = "SL"
+                    else:
+                        outcome = "TIMEOUT"
+                    closed_status.append(outcome)
+                    nets.append(net)
+                    roes.append(sum((t.roe_pct or 0.0) for t in filled) / n)
+                    pnls.append(sum((t.pnl_usd or 0.0) for t in filled) / n)
+                elif any(t.status == "OPEN" for t in legs):
+                    open_cnt += 1
+                elif any(t.status == "PENDING_LIMIT" for t in legs):
+                    pending += 1
+                elif any(t.status == "EXPIRED" for t in legs):
+                    expired += 1
+
+            tp = closed_status.count("TP")
+            sl = closed_status.count("SL")
+            to = closed_status.count("TIMEOUT")
+            pure_wr = (100.0 * tp / (tp + sl)) if (tp + sl) else 0.0
+            wins_usd = sum(v for v in pnls if v > 0)
+            losses_usd = abs(sum(v for v in pnls if v < 0))
+            pf = (wins_usd / losses_usd) if losses_usd > 0 else (99.0 if wins_usd > 0 else 0.0)
+            n_closed = len(closed_status)
+
+            return {
+                "total": len(groups),
+                "closed": n_closed,
+                "tp": tp,
+                "sl": sl,
+                "timeout": to,
+                "expired": expired,
+                "open": open_cnt,
+                "pending": pending,
+                "pure_wr": round(pure_wr, 1),
+                "profit_factor": round(pf, 2),
+                "avg_net_pct": round(sum(nets) / n_closed, 2) if n_closed else 0.0,
+                "avg_roe_pct": round(sum(roes) / n_closed, 1) if n_closed else 0.0,
+                "total_pnl_usd": round(sum(pnls), 2),
+            }
+
         by_strat: Dict[str, Dict[str, Any]] = {}
         for code in sorted({t.strategy_code for t in trades}):
             by_strat[code] = _summarize([t for t in trades if t.strategy_code == code])
@@ -459,6 +538,6 @@ class Storage:
         return {
             "signals_total": sig_total,
             "signals_passed": sig_passed,
-            "overall": _summarize(trades),
+            "overall": _summarize_headline(trades),
             "by_strategy": by_strat,
         }

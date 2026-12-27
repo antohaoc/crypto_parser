@@ -21,7 +21,7 @@ from config import Config
 from notifier import TelegramNotifier
 from paper_trader import PaperTrader, evaluate_open_trade, evaluate_pending_limit, next_full_minute_ms
 from parser import SignalDeduplicator, flatten_telegram_text, parse_cextrack_message
-from storage import Storage
+from storage import PaperTrade, Storage
 from strategies import evaluate_signal
 
 USAR_ALERT = """🎰 #USAR buying 🔫 2.27M USDT in 15 min (10%) on [Binance Futures](https://www.binance.com/en/futures/USARUSDT)
@@ -627,9 +627,9 @@ def test_catchup_dedup_and_signal_time_anchor(tmp_path):
     assert [r["strategy_code"] for r in zil] == ["1A", "1B"]
     for r in zil:
         assert datetime.fromisoformat(r["signal_time_utc"]) == missed_dt
-        # expiry anchored to alert time (next full minute + 30m), not to catch-up time
+        # expiry anchored to alert time (next full minute + 60m), not to catch-up time
         exp = datetime.fromisoformat(r["expires_at_utc"])
-        assert exp == missed_dt.replace(second=0) + timedelta(minutes=31)
+        assert exp == missed_dt.replace(second=0) + timedelta(minutes=61)
     assert zil[0]["limit_price"] == pytest.approx(0.0012909, abs=1e-7)
 
     # Second catch-up: everything already seen -> no duplicates
@@ -679,4 +679,196 @@ def test_catchup_replays_seen_alert_for_10min_dedup(tmp_path):
     assert n_zil == 2  # only the first alert opened 1A+1B; the repeat is a 10-min duplicate
     row = storage._conn.execute("SELECT rejection_reasons FROM signals WHERE message_id=301").fetchone()
     assert "Duplicate" in row[0]
+    storage.close()
+
+
+# ---------------------------------------------------------------------------
+# 60-minute limit window, equal 1A/1B tracking, deduplicated headline stats
+# ---------------------------------------------------------------------------
+
+from strategies import STRATEGIES, StrategyDecision
+
+
+def test_limit_expiry_is_60_minutes_for_all_strategies():
+    assert {c: spec.limit_expiry_min for c, spec in STRATEGIES.items()} == {"1A": 60, "1B": 60, "2B": 60}
+
+
+def test_pending_limit_fills_at_minute_45_and_expires_after_60():
+    t0 = datetime(2026, 12, 26, 18, 8, 20, tzinfo=timezone.utc)
+    start_bar_dt = datetime.fromtimestamp(next_full_minute_ms(t0) / 1000.0, tz=timezone.utc)
+    expires = start_bar_dt + timedelta(minutes=STRATEGIES["1A"].limit_expiry_min)
+
+    def _trade(limit):
+        return PaperTrade(
+            id=1, signal_id=None, strategy_code="1A", symbol="PIXEL", pair="PIXELUSDT",
+            direction="SHORT", status="PENDING_LIMIT", signal_time_utc=t0.isoformat(),
+            alert_price=0.00261, live_price_at_signal=None, limit_price=limit,
+            tp_price=limit * 0.95, sl_price=limit * 1.05, expires_at_utc=expires.isoformat(),
+            filled_at_utc=None, timeout_at_utc=None, closed_at_utc=None, exit_price=None,
+            gross_pnl_pct=None, fee_pct=None, net_pnl_pct=None, roe_pct=None, pnl_usd=None,
+            margin_usd=40.0, notional_usd=400.0, leverage=10.0, funding_rate=None, badges="",
+            created_at_utc=t0.isoformat(), updated_at_utc=t0.isoformat(),
+        )
+
+    flat = (0.00260, 0.00262, 0.00258, 0.00260)
+    touch = (0.00262, 0.00267, 0.00261, 0.00265)
+
+    # Touch at minute index 45 (inside the 60-minute window) -> FILLED
+    bars = [flat] * 45 + [touch] + [flat] * 20
+    kl = _mk_klines(start_bar_dt, bars)
+    st, fill_dt = evaluate_pending_limit(_trade(0.002662), kl, start_bar_dt + timedelta(minutes=70))
+    assert st == "FILLED"
+    assert fill_dt == start_bar_dt + timedelta(minutes=45)
+
+    # Touch only at minute index 60 (first candle at/after expiry) -> EXPIRED
+    bars = [flat] * 60 + [touch] + [flat] * 5
+    kl = _mk_klines(start_bar_dt, bars)
+    st, _ = evaluate_pending_limit(_trade(0.002662), kl, start_bar_dt + timedelta(minutes=59))
+    assert st == "PENDING_LIMIT"
+    st, exp_dt = evaluate_pending_limit(_trade(0.002662), kl, start_bar_dt + timedelta(minutes=61))
+    assert st == "EXPIRED" and exp_dt == expires
+
+
+class _RecordingNotifier(TelegramNotifier):
+    def __init__(self):
+        super().__init__("", "")
+        self.sent = []
+
+    async def send(self, text, *a, **kw):
+        self.sent.append(text)
+        return True
+
+
+def test_paper_trader_tracks_both_1a_and_1b_on_same_alert(tmp_path):
+    cfg = _mk_config(tmp_path)
+    storage = Storage(cfg.db_path, cfg.csv_path)
+    notifier = _RecordingNotifier()
+    trader = PaperTrader(cfg, storage, _FakeBinance(), notifier)
+    ts = datetime(2026, 12, 26, 18, 8, 0, tzinfo=timezone.utc)
+    sig = parse_cextrack_message(BUYING_PASS_1A_1B, timestamp_utc=ts, message_id=777)
+    signal_id = storage.log_signal(
+        sig, has_binance_futures=True, has_binance_spot=True, live_price=150.0,
+        funding_rate=0.0, passed=True, matched_strategies=["1A", "1B"], rejection_reasons=[],
+    )
+    ev = evaluate_signal(sig, has_binance_futures=True, has_binance_spot=True)
+    assert {d.strategy_code for d in ev.passed_decisions} == {"1A", "1B"}
+
+    async def _open_all():
+        out = []
+        for d in ev.passed_decisions:
+            out.append(await trader.open_paper_trade(
+                signal_id=signal_id, signal=sig, decision=d, live_price=150.0, funding_rate=0.0,
+            ))
+        return out
+
+    opened = asyncio.run(_open_all())
+    assert all(t is not None for t in opened)
+    rows = storage._conn.execute("SELECT strategy_code, expires_at_utc, signal_time_utc FROM paper_trades ORDER BY id").fetchall()
+    assert [r["strategy_code"] for r in rows] == ["1A", "1B"]
+    for r in rows:
+        exp = datetime.fromisoformat(r["expires_at_utc"])
+        start = datetime.fromtimestamp(next_full_minute_ms(ts) / 1000.0, tz=timezone.utc)
+        assert exp == start + timedelta(minutes=60)
+    storage.close()
+
+
+def _add_closed(storage, *, signal_id, code, symbol, status, net, pnl_usd, roe=None):
+    t0 = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+    tr = storage.create_trade(
+        signal_id=signal_id, strategy_code=code, symbol=symbol, pair=f"{symbol}USDT",
+        direction="SHORT", signal_time_utc=t0, alert_price=1.0, live_price_at_signal=1.0,
+        limit_price=1.02, tp_price=0.97, sl_price=1.07, expires_at_utc=t0 + timedelta(minutes=60),
+        margin_usd=40.0, notional_usd=400.0, leverage=10.0, funding_rate=0.0, badges=[],
+    )
+    if status == "EXPIRED":
+        storage.mark_expired(tr.id, t0 + timedelta(minutes=60))
+        return tr
+    storage.mark_filled(tr.id, t0 + timedelta(minutes=5), t0 + timedelta(minutes=185))
+    roe = net * 10.0 if roe is None else roe
+    storage.mark_closed(
+        tr.id, status=status, closed_at_utc=t0 + timedelta(minutes=60), exit_price=1.0,
+        gross_pnl_pct=net, fee_pct=0.0, net_pnl_pct=net, roe_pct=roe, pnl_usd=pnl_usd,
+    )
+    return tr
+
+
+def _log(storage, message_id, symbol, text=BUYING_PASS_1A_1B):
+    sig = parse_cextrack_message(text.replace("#SOL", f"#{symbol}"), timestamp_utc=datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc), message_id=message_id)
+    return storage.log_signal(
+        sig, has_binance_futures=True, has_binance_spot=True, live_price=1.0,
+        funding_rate=0.0, passed=True, matched_strategies=["1A", "1B"], rejection_reasons=[],
+    )
+
+
+def test_stats_dedup_dia_both_tp_same_alert(tmp_path):
+    storage = Storage(tmp_path / "t.db", tmp_path / "t.csv")
+    sid = _log(storage, 501, "DIA")
+    _add_closed(storage, signal_id=sid, code="1A", symbol="DIA", status="TP", net=4.96, pnl_usd=19.83)
+    _add_closed(storage, signal_id=sid, code="1B", symbol="DIA", status="TP", net=5.96, pnl_usd=23.84)
+    stats = storage.get_stats()
+    ov = stats["overall"]
+    assert ov["total"] == 1 and ov["closed"] == 1 and ov["tp"] == 1
+    assert ov["avg_net_pct"] == pytest.approx(5.46)
+    assert ov["total_pnl_usd"] == pytest.approx(21.84, abs=0.01)
+    assert stats["by_strategy"]["1A"]["total"] == 1 and stats["by_strategy"]["1A"]["tp"] == 1
+    assert stats["by_strategy"]["1B"]["total"] == 1 and stats["by_strategy"]["1B"]["tp"] == 1
+    assert stats["by_strategy"]["1A"]["total_pnl_usd"] == pytest.approx(19.83)
+    assert stats["by_strategy"]["1B"]["total_pnl_usd"] == pytest.approx(23.84)
+    storage.close()
+
+
+def test_stats_dedup_mixed_sl_and_tp(tmp_path):
+    storage = Storage(tmp_path / "t.db", tmp_path / "t.csv")
+    sid = _log(storage, 502, "DIA")
+    _add_closed(storage, signal_id=sid, code="1A", symbol="DIA", status="SL", net=-5.10, pnl_usd=-20.40)
+    _add_closed(storage, signal_id=sid, code="1B", symbol="DIA", status="TP", net=5.96, pnl_usd=23.84)
+    ov = storage.get_stats()["overall"]
+    assert ov["total"] == 1 and ov["closed"] == 1
+    assert ov["tp"] == 1 and ov["sl"] == 0  # average net = +0.43 > 0 -> TP
+    assert ov["avg_net_pct"] == pytest.approx(0.43)
+    assert ov["total_pnl_usd"] == pytest.approx(1.72, abs=0.01)
+
+    sid2 = _log(storage, 503, "ZIL", ZIL_ALERT)
+    _add_closed(storage, signal_id=sid2, code="1A", symbol="ZIL", status="SL", net=-5.10, pnl_usd=-20.40)
+    _add_closed(storage, signal_id=sid2, code="1B", symbol="ZIL", status="TP", net=1.00, pnl_usd=4.00)
+    ov = storage.get_stats()["overall"]
+    assert ov["total"] == 2 and ov["closed"] == 2
+    assert ov["tp"] == 1 and ov["sl"] == 1  # ZIL average net = -2.05 < 0 -> SL
+    storage.close()
+
+
+def test_stats_single_filled_leg_expired_sibling_does_not_dilute(tmp_path):
+    storage = Storage(tmp_path / "t.db", tmp_path / "t.csv")
+    sid = _log(storage, 504, "PIXEL")
+    _add_closed(storage, signal_id=sid, code="1A", symbol="PIXEL", status="TP", net=4.96, pnl_usd=19.84)
+    _add_closed(storage, signal_id=sid, code="1B", symbol="PIXEL", status="EXPIRED", net=0.0, pnl_usd=0.0)
+    stats = storage.get_stats()
+    ov = stats["overall"]
+    assert ov["total"] == 1 and ov["closed"] == 1 and ov["tp"] == 1
+    assert ov["expired"] == 0
+    assert ov["avg_net_pct"] == pytest.approx(4.96)
+    assert ov["total_pnl_usd"] == pytest.approx(19.84)
+    assert stats["by_strategy"]["1B"]["expired"] == 1
+    storage.close()
+
+
+def test_stats_two_alerts_same_symbol_count_separately(tmp_path):
+    storage = Storage(tmp_path / "t.db", tmp_path / "t.csv")
+    s1 = _log(storage, 601, "DIA")
+    s2 = _log(storage, 602, "DIA")
+    _add_closed(storage, signal_id=s1, code="1A", symbol="DIA", status="TP", net=4.96, pnl_usd=19.83)
+    _add_closed(storage, signal_id=s1, code="1B", symbol="DIA", status="TP", net=5.96, pnl_usd=23.84)
+    _add_closed(storage, signal_id=s2, code="1A", symbol="DIA", status="SL", net=-5.10, pnl_usd=-20.40)
+    ov = storage.get_stats()["overall"]
+    assert ov["total"] == 2 and ov["closed"] == 2
+    assert ov["tp"] == 1 and ov["sl"] == 1
+    storage.close()
+
+
+def test_stats_trades_without_message_id_are_not_merged(tmp_path):
+    storage = Storage(tmp_path / "t.db", tmp_path / "t.csv")
+    _add_closed(storage, signal_id=None, code="1A", symbol="SOL", status="TP", net=4.96, pnl_usd=19.83)
+    _add_closed(storage, signal_id=None, code="1B", symbol="SOL", status="TP", net=5.96, pnl_usd=23.84)
+    ov = storage.get_stats()["overall"]
+    assert ov["total"] == 2 and ov["tp"] == 2
     storage.close()

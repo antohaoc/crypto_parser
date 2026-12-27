@@ -15,7 +15,7 @@ import aiohttp
 
 from parser import CexTrackSignal
 from storage import PaperTrade
-from strategies import StrategyDecision
+from strategies import STRATEGIES, StrategyDecision
 
 logger = logging.getLogger(__name__)
 
@@ -220,7 +220,7 @@ class TelegramNotifier:
     async def notify_expired(self, trade: PaperTrade) -> None:
         msg = (
             f"⌛ <b>EXPIRED #{trade.id}</b> | [{trade.strategy_code}] {trade.direction} {trade.pair}\n"
-            f"Лимитка <code>{_fmt_price(trade.limit_price)}</code> не зацепилась за 30 минут."
+            f"Лимитка <code>{_fmt_price(trade.limit_price)}</code> не зацепилась за {STRATEGIES[trade.strategy_code].limit_expiry_min} минут."
         )
         await self.send(msg)
 
@@ -234,7 +234,7 @@ class TelegramNotifier:
             f"Net: <b>{(trade.net_pnl_pct or 0.0):+.2f}%</b> | "
             f"{trade.leverage:g}x ROE: <b>{(trade.roe_pct or 0.0):+.1f}%</b> | "
             f"PnL: <b>{(trade.pnl_usd or 0.0):+.2f} USDT</b>\n\n"
-            f"📊 <b>Итого Paper ({ov['closed']} сд.):</b> "
+            f"📊 <b>Итого Paper (макс. 1/сигнал, {ov['closed']} сд.):</b> "
             f"Pure WR {ov['pure_wr']:.1f}% ({ov['tp']} TP / {ov['sl']} SL / {ov['timeout']} TO) | "
             f"PF {ov['profit_factor']:.2f} | Итог: <b>{ov['total_pnl_usd']:+.2f} USDT</b>"
         )

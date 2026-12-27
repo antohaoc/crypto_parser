@@ -193,7 +193,7 @@ class PaperTrader:
                 if trade.status == "PENDING_LIMIT":
                     sig_dt = datetime.fromisoformat(trade.signal_time_utc)
                     start_ms = next_full_minute_ms(sig_dt)
-                    klines = await self.binance.get_1m_klines(trade.pair, start_time_ms=start_ms, limit=60)
+                    klines = await self.binance.get_1m_klines(trade.pair, start_time_ms=start_ms, limit=90)
                     new_status, event_dt = evaluate_pending_limit(trade, klines, now)
                     if new_status == "FILLED" and event_dt is not None:
                         spec = STRATEGIES[trade.strategy_code]

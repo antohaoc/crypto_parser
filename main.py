@@ -42,6 +42,7 @@ def print_stats(config: Config) -> None:
     ov = stats["overall"]
     print("=" * 64)
     print("CryptoAttack Stage 1 — Paper Trading Statistics")
+    print("Итого Paper: макс. 1 сделка на сигнал/монету (1A+1B одного алерта усредняются)")
     print("=" * 64)
     print(f"Signals logged : {stats['signals_total']} (passed: {stats['signals_passed']})")
     print(
@@ -56,6 +57,7 @@ def print_stats(config: Config) -> None:
     )
     if stats["by_strategy"]:
         print("-" * 64)
+        print("По стратегиям (каждая сделка отдельно, без объединения):")
         for code, st in stats["by_strategy"].items():
             print(
                 f"  [{code}] closed={st['closed']:3d} (TP={st['tp']} SL={st['sl']} TO={st['timeout']}) | "
@@ -325,7 +327,7 @@ class SignalProcessor:
                     decision.sl_price,
                 )
                 # Paper trade timing is anchored to the alert time (sig.timestamp_utc),
-                # so a caught-up alert keeps its original 30-minute limit window.
+                # so a caught-up alert keeps its original 60-minute limit window.
                 await self.trader.open_paper_trade(
                     signal_id=signal_id,
                     signal=sig,

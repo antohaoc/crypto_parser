@@ -34,7 +34,7 @@ STRATEGIES = {
         alert_side="buying",
         direction="SHORT",
         limit_offset_pct=2.0,
-        limit_expiry_min=30,
+        limit_expiry_min=60,
         tp_pct=5.0,
         sl_pct=5.0,
         timeout_min=180,
@@ -48,7 +48,7 @@ STRATEGIES = {
         alert_side="buying",
         direction="SHORT",
         limit_offset_pct=3.0,
-        limit_expiry_min=30,
+        limit_expiry_min=60,
         tp_pct=6.0,
         sl_pct=5.0,
         timeout_min=360,
@@ -64,7 +64,7 @@ STRATEGIES = {
         alert_side="selling",
         direction="LONG",
         limit_offset_pct=-4.0,
-        limit_expiry_min=30,
+        limit_expiry_min=60,
         tp_pct=6.0,
         sl_pct=5.0,
         timeout_min=180,
@@ -84,7 +84,7 @@ class StrategyDecision:
     limit_price: Optional[float] = None
     tp_price: Optional[float] = None
     sl_price: Optional[float] = None
-    expiry_min: int = 30
+    expiry_min: int = 60
     timeout_min: int = 180
     badges: List[str] = field(default_factory=list)
     rejection_reasons: List[str] = field(default_factory=list)
